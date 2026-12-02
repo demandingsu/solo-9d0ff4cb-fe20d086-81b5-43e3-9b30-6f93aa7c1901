@@ -1,9 +1,14 @@
-# 闭馆巡查服务：查空生效 · 开门触发复查 · 漏报补登重判
+# 闭馆巡查服务：查空生效 · 开门触发复查 · 漏报补登重判 · 维修工单批量验收
 
 用 **FastAPI + SQLite + Docker Compose** 实现的闭馆巡查后端。巡查员上报“查空”，
 领班通过接口拿到**当前还得再巡的展厅**；系统按事件的**实际时刻**回放全部记录
 （同一时刻按**登记顺序**），并完整实现“门全关查空才生效”“开门触发整个连通
 区域重巡且关门不撤销”“漏报开关门可补登、补登成功后全量重判、失败维持原判定”。
+
+在此之上还提供**维修工单批量验收**：同一轮试门可能落在多张工单的时段内，
+领班按批报验——每张单填单号、门号、试门起止时刻与所需轮数；系统按每扇门的
+已生效记录配轮（开门记录紧接关门记录、两条都在时段内含两端算一轮），整批
+配齐才验收，每条门记录全库只用一次，凭单号可查到验收当时用到的开关门记录。
 
 启动后打开 **<http://localhost:8000/docs>** 即可在 Swagger UI 中逐接口演示；
 根路径 <http://localhost:8000/> 有一个简易状态看板。
@@ -56,11 +61,13 @@ Swagger 中按分组操作即可；也可以直接跑无人值守的端到端脚
 
 ```bash
 # 服务在 8000 上运行时（容器或本地均可，脚本在宿主机执行）
-python3 scripts/e2e_demo.py --base-url http://localhost:8000
+python3 scripts/e2e_demo.py --base-url http://localhost:8000        # 巡查主线（48 项断言）
+python3 scripts/e2e_acceptance.py --base-url http://localhost:8000  # 工单验收主线（40 项断言）
 ```
 
-脚本会创建带时间戳的独立展厅/门，自动验证两条主线并打印 48 项断言，
-完整输出见 [`docs/e2e-transcript.txt`](docs/e2e-transcript.txt)。
+脚本会创建带时间戳的独立展厅/门，自动验证两条主线并打印断言结果，
+完整输出见 [`docs/e2e-transcript.txt`](docs/e2e-transcript.txt) 与
+[`docs/e2e-acceptance-transcript.txt`](docs/e2e-acceptance-transcript.txt)。
 
 手工 curl 最小演示（演示库已预置 A–F 六厅、D1–D4 四门；下面用一组自洽的
 历史时刻，可反复执行，第 0 步会先重置）：
@@ -107,6 +114,50 @@ curl -s -i -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/
   -d '{"door_code":"D1","action":"close","occurred_at":"2026-12-01T08:00:00+00:00"}'
 ```
 
+工单批量验收的最小演示（紧接上文的演示拓扑；先重置，再给 D1 登记 4 轮试门记录）：
+
+```bash
+BASE=http://localhost:8000
+curl -s -X POST $BASE/api/admin/reset -H 'Content-Type: application/json' -d '{"confirm": true}'
+
+# 1) D1 上报 4 轮试门记录：09:00/09:02、09:10/09:12、09:20/09:22、09:30/09:32
+for spec in "open 09:00:00" "close 09:02:00" "open 09:10:00" "close 09:12:00" \
+            "open 09:20:00" "close 09:22:00" "open 09:30:00" "close 09:32:00"; do
+  set -- $spec
+  curl -s -X POST $BASE/api/door-events -H 'Content-Type: application/json' \
+    -d "{\"door_code\":\"D1\",\"action\":\"$1\",\"occurred_at\":\"2026-12-01T$2+00:00\"}" > /dev/null
+done
+
+# 2) 批量验收：WO-001 窗口 [09:05,09:25] 要 1 轮，WO-002 窗口 [09:15,09:35] 要 2 轮
+#    两单时段重叠，整批能配齐 -> 201
+#    -> WO-001 配到 09:10/09:12 一轮；WO-002 配到 09:20/09:22、09:30/09:32 两轮
+curl -s -X POST $BASE/api/acceptances -H 'Content-Type: application/json' -d '{
+  "actor": "领班-老赵",
+  "orders": [
+    {"order_no":"WO-001","door_code":"D1","window_start":"2026-12-01T09:05:00+00:00","window_end":"2026-12-01T09:25:00+00:00","rounds_required":1},
+    {"order_no":"WO-002","door_code":"D1","window_start":"2026-12-01T09:15:00+00:00","window_end":"2026-12-01T09:35:00+00:00","rounds_required":2}
+  ]}'
+
+# 3) 凭单号查验收当时用到的开关门记录
+curl -s $BASE/api/acceptances/WO-002
+
+# 4) 两批争用：WO-003 在 [08:55,09:35] 要 2 轮 -> 只剩 09:00/09:02 一轮可用
+#    -> 409 整批退回，不占用任何记录
+curl -s -X POST $BASE/api/acceptances -H 'Content-Type: application/json' \
+  -d '{"orders":[{"order_no":"WO-003","door_code":"D1","window_start":"2026-12-01T08:55:00+00:00","window_end":"2026-12-01T09:35:00+00:00","rounds_required":2}]}'
+
+# 5) 补登一对新记录（10:00 开 / 10:02 关）-> WO-004 用补登的新记录验收
+curl -s -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/json' \
+  -d '{"door_code":"D1","action":"open","occurred_at":"2026-12-01T10:00:00+00:00","note":"漏报补登"}'
+curl -s -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/json' \
+  -d '{"door_code":"D1","action":"close","occurred_at":"2026-12-01T10:02:00+00:00","note":"漏报补登"}'
+curl -s -X POST $BASE/api/acceptances -H 'Content-Type: application/json' \
+  -d '{"orders":[{"order_no":"WO-004","door_code":"D1","window_start":"2026-12-01T09:58:00+00:00","window_end":"2026-12-01T10:05:00+00:00","rounds_required":1}]}'
+
+# 6) 再查 WO-001：补登之后凭据仍是验收当时的那对记录
+curl -s $BASE/api/acceptances/WO-001
+```
+
 > 时间戳也可以不传（默认服务器当前时刻）；补登必须显式给出漏报事件的**实际时刻**。
 > 同一时刻的事件用相同 ISO 时间即可，系统按全局登记序号 `reg_seq` 定先后。
 
@@ -130,6 +181,9 @@ curl -s -i -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/
 | POST | `/api/backfills/{id}/apply` | 校验并生效补登；失败驳回（409），原判定不变 |
 | POST | `/api/backfills/{id}/cancel` | 取消 pending 补登单 |
 | POST | `/api/door-events/backfill` | 一步式补登（申请+生效；失败 409 且不写门记录） |
+| POST | `/api/acceptances` | **批量验收维修工单**：整批配齐轮数才验收（201），否则整批退回（409） |
+| GET | `/api/acceptances` | 已验收工单列表（含每单轮次凭据） |
+| GET | `/api/acceptances/{order_no}` | **凭单号查验收当时用到的开关门记录** |
 | GET | `/api/foreman/needs` | **领班极简接口：还得再巡的展厅编码** |
 | GET | `/api/foreman/halls` | 领班完整快照（每厅状态/依据、门状态、查空判定、触发链、pending 补登） |
 | POST | `/api/admin/reset` | 演示重置（需 `{"confirm": true}`） |
@@ -167,17 +221,45 @@ curl -s -i -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/
 > 只需调整 `app/adjudication.py` 中开门分支的分量计算（约 10 行），
 > 测试 `test_static_component_propagates_transitively` 锁定了当前口径。
 
+### 5.1 工单验收语义（实现口径）
+
+1. **一轮的判定**：取该门全部已生效门记录（`door_events`，含补登成功的记录），
+   按 `(实际时刻 occurred_us, 登记序 reg_seq)` 排序；一条 `open` 记录**紧接**
+   一条 `close` 记录（排序后相邻的两条）构成一轮，且两条的实际时刻都落在
+   工单时段 `[window_start, window_end]` 内（**含两端**）。
+   例：`open, open, close` 只算一轮（后两条）；单独的 `close` 或末尾未配对
+   的 `open` 都不算。
+2. **整批原子**：一批工单统一配轮——全部配齐才在**单个事务**里写入批次、
+   工单与凭据（验收 201）；任一单配不齐、批内单号重复、或单号已验收，
+   整批退回（409），一行不写、不占用任何记录。
+3. **每条记录只用一次**：已被验收工单占用的开/关门记录不再参与后续任何
+   批次（`acceptance_rounds` 上 `open_event_id`/`close_event_id` 的 UNIQUE
+   约束兜底）。配对结构先在完整记录序列上确定，再过滤含已占用记录的轮次——
+   所以后来的补登即使给某条已占用记录“配上了”另一条记录，该记录也不可复用。
+4. **时段可重叠**：同一批内多张单的时段（甚至同一扇门）可以重叠，只要整批
+   能配齐就验收。分配按“槽位（候选轮次）时刻升序扫描、分给当前可接且时段
+   截止最早的单”进行——对区间需求是最优分配（存在可行方案时必能配齐），
+   且结果确定（同优先级按报单先后）。
+5. **验收时点**：配轮与写库在同一事务内完成，验收以存单时已生效的门记录
+   为准；配轮期间门岗上报、补登照常入账（互不影响，SQLite 行级写入串行化，
+   并发冲突由 UNIQUE 约束兜底为 409 整批退回）。已验收的凭据只增不改，
+   之后的补登不改变已配凭据。
+6. **凭据查询**：`GET /api/acceptances/{order_no}` 返回验收当时配定的每轮
+   开/关门记录（含动作、实际时刻、登记序、来源 live/backfill）。
+
 ## 6. 测试与实测
 
 ```bash
-# 单元/接口测试（12 个用例，FastAPI TestClient + 临时 SQLite）
+# 单元/接口测试（26 个用例，FastAPI TestClient + 临时 SQLite）
 pip install pytest httpx
 python -m pytest tests/ -v
-# 最近一次结果：12 passed，见 docs/pytest-transcript.txt
+# 最近一次结果：26 passed，见 docs/pytest-transcript.txt
 
-# 对运行中的服务做 48 项端到端断言
+# 对运行中的服务做端到端断言：巡查主线 48 项 + 工单验收主线 40 项
 python3 scripts/e2e_demo.py --base-url http://localhost:8000
-# 最近一次结果：通过 48 / 失败 0，见 docs/e2e-transcript.txt
+python3 scripts/e2e_acceptance.py --base-url http://localhost:8000
+# 最近一次结果：48/48、40/40 全部通过，
+# 见 docs/e2e-transcript.txt 与 docs/e2e-acceptance-transcript.txt
 ```
 
 交付说明（实现细节、实测过程与未完成项）见 [`DELIVERY.md`](DELIVERY.md)。
@@ -190,15 +272,18 @@ app/
   schemas.py      请求模型（含 /docs 字段说明）
   db.py           SQLite schema、连接、全局登记序号、演示拓扑播种、重置
   adjudication.py 事件回放 / 全量重判核心（纯只读计算）
-  service.py      用例层：登记、补登状态机与时间线校验
+  acceptance.py   工单验收配轮引擎：候选轮次配对 + 整批最优分配（纯计算）
+  service.py      用例层：登记、补登状态机与时间线校验、批量验收与凭据查询
   timeutil.py     实际时刻解析与排序键
 scripts/
-  e2e_demo.py     标准库端到端实测脚本（48 项断言）
+  e2e_demo.py       巡查主线端到端实测脚本（48 项断言）
+  e2e_acceptance.py 工单验收主线端到端实测脚本（40 项断言）
 tests/
-  test_adjudication.py  12 个规则/接口测试
+  test_adjudication.py  巡查判定规则/接口测试（12 个用例）
+  test_acceptance.py    工单批量验收规则/接口测试（14 个用例）
   conftest.py
 Dockerfile        python:3.12-slim + uvicorn，含 HEALTHCHECK
 docker-compose.yml  服务 + 命名卷 + 端口 + 健康检查
 requirements.txt  固定版本依赖
-docs/             实测记录（pytest / e2e 原始输出）
+docs/             实测记录（pytest / e2e / 并发探针原始输出）
 ```

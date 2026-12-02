@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class HallCreate(BaseModel):
@@ -74,3 +74,47 @@ class ResetRequest(BaseModel):
         False,
         description="演示用：必须显式传 true 才会清空全部数据并重建初始拓扑。",
     )
+
+
+class AcceptanceOrderIn(BaseModel):
+    """一张待验收的维修工单。
+
+    一轮试门 = 该门已生效记录中一条开门记录紧接一条关门记录，
+    且两条的实际时刻都落在 ``[window_start, window_end]`` 内（含两端）。
+    """
+
+    order_no: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="维修工单号，全库唯一。批内重复或该单号已验收都会整批退回。",
+        examples=["WO-2026-001"],
+    )
+    door_code: str = Field(..., description="试门的门编码", examples=["D1"])
+    window_start: datetime = Field(
+        ..., description="试门时段开始时刻（ISO-8601，含该时刻）"
+    )
+    window_end: datetime = Field(
+        ..., description="试门时段结束时刻（ISO-8601，含该时刻）"
+    )
+    rounds_required: int = Field(
+        ..., ge=1, le=1000, description="所需试门轮数（≥1）", examples=[2]
+    )
+
+    @model_validator(mode="after")
+    def _window_not_inverted(self) -> "AcceptanceOrderIn":
+        if self.window_end < self.window_start:
+            raise ValueError("试门时段结束时刻不能早于开始时刻")
+        return self
+
+
+class AcceptanceBatchCreate(BaseModel):
+    """批量验收请求：整批原子——全部工单配齐轮数才验收；
+    配不齐 / 批内单号重复 / 单号已验收，整批退回，不占用任何记录。"""
+
+    orders: list[AcceptanceOrderIn] = Field(
+        ..., min_length=1, max_length=200, description="本批待验收的工单（至少 1 张）"
+    )
+    actor: Optional[str] = Field(None, max_length=64, description="验收领班", examples=["领班-老赵"])
+    note: Optional[str] = Field(None, max_length=500, description="批次备注")

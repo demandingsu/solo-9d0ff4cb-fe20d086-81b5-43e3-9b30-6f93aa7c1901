@@ -1,270 +1,234 @@
-# 交付报告：闭馆巡查 · 查空与复查判定服务
+# 交付报告：维修工单批量验收（闭馆巡查服务增量）
 
-- 任务：用 FastAPI 写服务，SQLite 记录展厅、门连着哪两个厅、开关门与查空记录；
-  实现“实际时刻排序（同刻按登记顺序）、门全关查空才生效、开门触发整区重巡且
-  关门不撤销、漏报补登两阶段与失败维持原判定、补登成功全量重判”；
-  Docker Compose 启动并从 `/docs` 演示；交付前核对改动并实测指定场景。
-- 交付位置：`/workspace`（git 仓库 `main` 分支，初始提交为空归档；本次全部为新增文件，
+- 任务：在既有 FastAPI + SQLite 闭馆巡查服务上新增**批量验收 API**——同一轮试门
+  可能落在多张维修工单的时段内，领班按批报验，每张单填单号、门号、试门起止时刻
+  与所需轮数；按每扇门的已生效记录配轮（先看实际时刻、同刻按登记顺序；开门记录
+  紧接关门记录且两条都在时段内含两端算一轮）；时段重叠能配齐就整批验收；配不齐 /
+  批内单号重复 / 单号已验收则整批退回、不占用任何记录；每条记录只用一次；验收以
+  存单时已生效的门记录为准；凭单号查验收当时用到的开关门记录；沿用 Docker Compose
+  启动、从 /docs 演示。
+- 交付位置：`/workspace`（git 仓库 `main` 分支；本次在基线归档之上新增/修改文件，
   未执行 git commit——用户未要求提交）。
-- 结论：**12/12 自动化测试通过；对真实 uvicorn 服务的 48/48 项端到端断言通过**；
-  Docker Compose 配置与 Dockerfile 已校验，且在 Python 3.12（与镜像基础版本一致）
-  下用锁定依赖完成启动验证。本沙箱无 Docker 守护进程且禁止 user namespace，
-  容器内 `docker compose up` 未能在本机实际执行（见第 5 节“未完成项”）。
+- 结论：**26/26 自动化测试通过（基线 12 + 新增 14）；巡查主线 e2e 48/48、
+  验收主线 e2e 40/40 通过；并发探针（验收与门岗上报并发）无 5xx、凭据单用成立**。
+  任务点名的三个实测场景（时段重叠仍能验收、两批争用、补登后的凭据查询）全部
+  在真实 uvicorn 服务上验证通过。Docker Compose 配置沿用基线并重新校验；
+  本沙箱仍无 Docker 守护进程，容器级启动需在验收环境执行（见第 5 节）。
 
 ---
 
 ## 1. 实现概览
 
-### 1.1 数据模型（SQLite，`app/db.py`）
+### 1.1 数据模型（`app/db.py`，新增三张表）
 
 | 表 | 作用 | 关键字段 |
 | --- | --- | --- |
-| `halls` | 展厅 | `code` 唯一业务编码、`name`、`id` 即登记先后 |
-| `doors` | 门，记录连着哪两个厅 | `code`、`hall_a_id`→`halls.id`、`hall_b_id`→`halls.id`，CHECK 两端不同 |
-| `door_events` | **已生效**的开关门记录 | `door_id`、`action('open'/'close')`、`occurred_at`、`occurred_us`（实际时刻 UTC 微秒排序键）、`reg_seq`（全局登记序，与查空共用）、`source('live'/'backfill')`、`backfill_id`、`actor`、`note` |
-| `check_records` | 查空记录 | `hall_id`、`occurred_at`、`occurred_us`、`reg_seq`、`inspector`、`note` |
-| `backfills` | 补登单状态机 | `status('pending'/'applied'/'rejected'/'cancelled')`、补登的门/动作/实际时刻、`reason`、`applied_event_id` |
-| `app_meta` | 全局 `reg_seq` 计数器 | 开关门与查空共用单调登记序号 |
+| `acceptance_batches` | 验收批次（整批原子） | `order_count`、`actor`、`note`、`created_at` |
+| `work_orders` | 已验收工单 | `order_no` 唯一、`door_id`、`window_start/end`（ISO 与 µs 排序键各一份）、`rounds_required`、`rounds_assigned`、`batch_id` |
+| `acceptance_rounds` | 验收凭据（每轮用到的开/关记录） | `order_id`、`round_no`、`open_event_id` UNIQUE、`close_event_id` UNIQUE |
 
-设计要点：
+- `acceptance_rounds` 上两个 UNIQUE 约束在数据库层面落实“每条记录只能用一次”，
+  并发批次撞记录时由约束兜底为 409 整批退回。
+- 凭据只增不改：验收后不回写，之后的补登不改变已存凭据。
 
-- **实际时刻与登记顺序分离**：`occurred_us` 表示事件真实发生时间（补登的历史事件
-  即使刚录入也回到过去位置），`reg_seq` 表示入库登记顺序；回放排序键为
-  `(occurred_us, reg_seq)`，精确落实“按实际时刻判断，同刻按登记顺序”。
-- **补登不污染原判定**：pending 补登只存在于 `backfills` 表；只有 apply 校验通过才
-  向 `door_events` 插入 `source='backfill'` 的记录。失败只把补登单置 `rejected`
-  并写原因，不写门记录。
+### 1.2 配轮引擎（`app/acceptance.py`，纯计算）
 
-### 1.2 判定引擎（`app/adjudication.py`，`recompute()`，第 34 行起）
+- `find_candidate_rounds(events, consumed_ids)`：在单扇门按
+  `(occurred_us, reg_seq, id)` 排序的记录序列上扫描，`open` 后紧邻 `close`
+  即配成一轮（扫描指针一次跳过两条）；含已占用记录的轮次被过滤。
+  **配对结构只取决于完整记录序列**（“紧接”是物理时序关系），占用只影响可用性——
+  因此补登给已占用记录“配上”新记录后，该记录仍不可复用。
+- `allocate_door_rounds(rounds, demands)`：候选轮次即“槽位”，其 open/close 时刻
+  均随序号单调，故每张单可用槽位是连续区间 `[L,R]`；按槽位时刻升序扫描、
+  分给“可接且截止最早（R 最小，平局按报单先后）”的单。对区间需求这是最优
+  分配（存在可行方案必能配齐），且结果确定。测试
+  `test_allocation_prefers_tightest_window` 锁定该口径：宽窗口单报单在前也不会
+  抢走窄窗口单唯一可用的轮次。
 
-每次领班查询都从全部已提交记录**全量回放**（不维护易被历史插入打乱的增量状态）：
+### 1.3 用例层与 API（`app/service.py`、`app/main.py`、`app/schemas.py`）
 
-1. 初始：所有厅 `needs_patrol=True`（状态 `pending`），所有门 `closed`。
-2. 合并开关门与查空为统一时间线并按 `(occurred_us, reg_seq)` 排序
-   （`adjudication.py:108`）。
-3. 回放 `open`：置门开启 → 求该门在门-厅拓扑图中的**静态连通分量**（BFS，
-   `adjudication.py:79-96`）→ 若分量内存在任一 `needs_patrol=True` 的厅，
-   则整个分量全部置待巡并追加可审计依据（`adjudication.py:117-145`），
-   同时生成 `triggers` 记录（触发门、时刻、分量编码、触发时仍待查的厅）。
-4. 回放 `close`：仅置门关闭，**不清除**复查标记。
-5. 回放查空：检查该厅全部关联门在当前回放点的状态；全关则 `effective=True`、
-   该厅销项（`clear`，记录最近生效查空）；否则 `effective=False` 并给出未关门清单，
-   状态不变。
-6. 输出每厅 `state`（`pending` 初始待查 / `awaiting_recheck` 曾生效后被触发 /
-   `clear` 查空通过）、`reasons` 依据链、当前门状态、每条查空的重判结论、
-   触发链、pending 补登单与计数。
+- `POST /api/acceptances`（201/409/404/422）：校验顺序为
+  批内单号查重（409）→ 门存在性（404）→ 单号已验收（409）→ 按门分组整批配轮
+  （配不齐 409，明细给出每单所需轮数与窗口内当前可用轮数）→ 全部配齐后
+  **单事务**写入批次/工单/凭据。任一失败路径都不写库（“整批退回，不占用任何
+  新记录”）；`IntegrityError` 兜底并发冲突并显式回滚。
+- `GET /api/acceptances`：已验收工单列表（含每单轮次凭据）。
+- `GET /api/acceptances/{order_no}`：凭单号查验收当时用到的开关门记录
+  （动作/实际时刻/登记序/来源 live/backfill），未验收单号 404。
+- 请求模型：`AcceptanceOrderIn`（单号规则、时段起止、轮数 ≥1、时段倒置 422）、
+  `AcceptanceBatchCreate`（整批 1–200 单）。
+- `/docs` 新增分组“5. 维修工单验收（批量配轮 / 凭据查询）”；首页看板新增
+  “已验收工单”卡片与 JSON 入口；`/api/admin/reset` 现在同时清空验收数据。
 
-全量回放天然满足补登重判：补登成功后新门记录带着过去的 `occurred_us` 和最大的
-`reg_seq` 进入时间线，与“此前收到的全部查空”一起重新回放——补登期间那条原本
-不生效的查空可能因此变为生效（实测正是如此）。
+### 1.4 顺带修复的两个基线缺陷（实测中发现）
 
-### 1.3 API 与补登状态机（`app/main.py`、`app/service.py`、`app/schemas.py`）
-
-- 基础数据：`POST/GET /api/halls`、`POST/GET /api/doors`。
-- 记录：`POST /api/door-events`（实时登记即生效）、`GET /api/door-events`；
-  `POST /api/checks`（**任何时候都收单**，响应直接带本次判定）、`GET /api/checks`。
-- 补登：
-  - `POST /api/backfills` 创建 pending 申请（校验编码存在、时刻不在未来、无重复）；
-  - `POST /api/backfills/{id}/apply` 执行
-    `_validate_backfill_timeline()`（`service.py:249`）：把候选事件按实际时刻插回，
-    用既有记录折叠出此前门状态，要求 `open` 前为 closed、`close` 前为 open，
-    并做重复检测；矛盾即驳回（409 + rejected 留痕），通过则写门记录并 applied
-    （`service.py:284`）；
-  - `POST /api/backfills/{id}/cancel`；
-  - `POST /api/door-events/backfill` 一步式补登（申请+生效，失败 409 不写记录）。
-- 领班：`GET /api/foreman/needs`（极简：待巡编码列表）与
-  `GET /api/foreman/halls`（完整判定快照，`main.py:314`）。
-- 演示辅助：`GET /` 中文状态看板（原生 JS 拉领班快照渲染）、`/docs` Swagger
-  （所有接口带中文 summary 与字段说明）、`GET /api/health`、
-  `POST /api/admin/reset`（需 `confirm:true`，清空并恢复 6 厅 4 门演示拓扑）。
-- 全局业务错误 `ApiError` 统一转 JSON（404/409/422/400），Pydantic 校验失败
-  由 FastAPI 返回 422；开放 CORS 便于演示。
-
-### 1.4 容器化（`Dockerfile`、`docker-compose.yml`）
-
-- `Dockerfile`：`python:3.12-slim-bookworm`，先装 `requirements.txt`
-  （`fastapi==0.165.0`、`uvicorn[standard]==0.55.0`，已在 Python 3.12 实测安装
-  并启动），拷贝 `app/`，`MUSEUM_DB=/data/museum.db`，内置 `HEALTHCHECK`，
-  CMD 为 `uvicorn app.main:app --host 0.0.0.0 --port 8000`。
-- `docker-compose.yml`：服务 `museum-patrol`，端口 `8000:8000`，
-  命名卷 `museum-patrol-data` 持久化 `/data`，compose 级健康检查，
-  `restart: unless-stopped`。
-- `.dockerignore`/`.gitignore` 排除 `.git`、缓存、`*.db`、测试产物等。
-- 首次启动自动建表并播种演示拓扑：A–F 六个展厅；D1(A-B)、D2(B-C)、D3(C-D)
-  构成 4 厅连通链，D4(E-F) 为独立连通块；**无任何事件记录**，即“各厅待查、
-  门全关”的初始态，方便从 `/docs` 直接开演。
+1. **SQLite 连接线程安全**：uvicorn 线程池下依赖注入与端点可能运行在不同线程，
+   并发时 `sqlite3.ProgrammingError`（500）。`db.connect()` 增加
+   `check_same_thread=False`（连接按请求创建、随请求关闭，不跨请求共享，安全）。
+   这是“配轮次时门岗上报照常入账”在并发下的前提。
+2. **重置的循环外键**：`door_events.backfill_id` 与 `backfills.applied_event_id`
+   互相引用，库中一旦存在已生效补登，`POST /api/admin/reset` 的 DROP 序列必然
+   触发 `FOREIGN KEY constraint failed`（500，且库被删成半残）。`reset_all`
+   改为先 `PRAGMA foreign_keys = OFF` 再按子到父顺序 DROP、最后恢复。
+   回归测试：`test_reset_clears_acceptances`（含已生效补登 + 已验收工单时重置）。
 
 ### 1.5 需求逐条对照
 
 | 题目要求 | 落地位置 / 验证 |
 | --- | --- |
-| FastAPI 服务 | `app/main.py`，`/docs` 200 |
-| SQLite 记展厅、门连哪两厅、开关门与查空记录 | `app/db.py` 五张表 |
-| 起初各厅待查、门全关 | `recompute` 初始状态 + 播种无记录；测试 `test_initial_state_all_pending_doors_closed` |
-| 按实际时刻判断，同刻按登记顺序 | 排序键 `(occurred_us, reg_seq)`；测试 `test_same_timestamp_tie_breaks_by_registration_order`（正反两种登记顺序） |
-| 只有厅门全关时查空才生效 | 回放点检查关联门状态；测试 `test_check_effective_only_when_all_doors_closed` |
-| 开门后相通厅里有待查 → 整个连通区域重巡 | 开门分支静态分量传播；测试 `test_open_triggers_whole_component...`、`test_static_component_propagates_transitively`、`test_disconnected_components_do_not_cross` |
-| 关门也不撤销复查 | close 不触碰标记；测试断言关门后仍待巡 |
-| 漏报开关门可补登，补登期间仍可报查空 | pending 申请 + 查空接口不受补登影响；e2e 步骤 9–10 |
-| 领班先按已生效门记录判定 | 快照只回放 `door_events`；pending 单仅展示；e2e 步骤 11 |
-| 补登成功后用补齐门记录 + 此前全部查空重判 | apply 后全量 `recompute`；e2e 步骤 13 断言补登期间查空由不生效变生效、待巡列表收缩 |
-| 补登失败仍按原门记录判断 | 矛盾补登 409/rejected、门记录不增加、待巡不变；e2e 步骤 12 + 测试 `test_one_shot_backfill_failure...` |
-| Docker Compose 启动、/docs 演示 | 提供 `Dockerfile` + `docker-compose.yml`；YAML 校验通过；同命令在 Py3.12 验证（容器内实际构建受沙箱限制，见未完成项） |
-| 交付前核对改动并实测 | 编译、12 测试、48 项 e2e、文件清点（见第 4 节） |
+| 批量验收 API：单号、门号、试门起止、所需轮数 | `POST /api/acceptances`，`AcceptanceOrderIn` |
+| 按每扇门已生效记录判断，先看实际时刻、同刻按登记顺序 | 排序键 `(occurred_us, reg_seq, id)`；测试 `test_same_timestamp_pairing_uses_registration_order` |
+| 开门紧接关门、两条都在时段内（含两端）算一轮 | `find_candidate_rounds`；测试 `test_round_requires_open_immediately_followed_by_close`、`test_window_bounds_inclusive`（±1µs 边界） |
+| 时段重叠，能给整批配齐就验收 | 整批最优分配；测试 `test_overlapping_windows_batch_accepted`；e2e 主线 A |
+| 配不齐整批退回、不占用任何新记录 | 409 + 一行不写；测试 `test_shortage_rejects_whole_batch_and_consumes_nothing`；e2e 主线 B |
+| 批内单号重复整批退回 | 409 `duplicates_in_batch`；测试 `test_duplicate_order_no_in_batch_rejected` |
+| 单号已验收整批退回 | 409 `already_accepted`；测试 `test_already_accepted_order_no_rejected` |
+| 配轮次时门岗上报照常入账，验收以存单时已生效记录为准 | 配轮+写库单事务；并发探针 90/90 上报 201、无 5xx；测试 `test_live_events_still_recorded_during_acceptance` |
+| 每条记录只能用一次，即使后来的补登给它配上另一条记录 | 占用集合 + UNIQUE 约束；测试 `test_backfill_after_acceptance_keeps_credential_and_single_use`；e2e 主线 C 步骤 12 |
+| 凭单号查验收当时用到的开关门记录 | `GET /api/acceptances/{order_no}`；e2e 主线 C 步骤 11 |
+| 沿用 Docker Compose 启动、从 /docs 演示 | Compose/Dockerfile 未变仍适用；/docs 新增验收分组 |
+| 交付前核对改动并实测三个场景 | 见第 2、3 节 |
 
 ---
 
 ## 2. 实测结果
 
-### 2.1 自动化测试（pytest，12/12 通过）
+### 2.1 自动化测试（pytest，26/26 通过）
 
-命令：`/tmp/pyenv/bin/python -m pytest tests/ -v`（Python 3.11.2，
-fastapi 0.165.0 / starlette 1.10.0 / pydantic 2.14.4 / httpx 0.29.0）。
+命令：`/tmp/venv311/bin/python -m pytest tests/ -v`（Python 3.11.2，
+fastapi 0.165.0 / pydantic 2.14.4 / httpx 0.29.0，与锁定依赖一致）。
+基线 12 个用例全部保持通过；新增 14 个验收用例：
 
 ```
-tests/test_adjudication.py::test_initial_state_all_pending_doors_closed PASSED
-tests/test_adjudication.py::test_check_effective_only_when_all_doors_closed PASSED
-tests/test_adjudication.py::test_open_triggers_whole_component_and_close_is_sticky PASSED
-tests/test_adjudication.py::test_static_component_propagates_transitively PASSED
-tests/test_adjudication.py::test_disconnected_components_do_not_cross PASSED
-tests/test_adjudication.py::test_same_timestamp_tie_breaks_by_registration_order PASSED
-tests/test_adjudication.py::test_backfill_pending_then_check_then_apply_rejudges_all PASSED
-tests/test_adjudication.py::test_one_shot_backfill_failure_leaves_original_records PASSED
-tests/test_adjudication.py::test_duplicate_backfill_rejected PASSED
-tests/test_adjudication.py::test_cancel_pending_backfill PASSED
-tests/test_adjudication.py::test_reset_endpoint PASSED
-tests/test_adjudication.py::test_error_cases PASSED
-======================== 12 passed, 1 warning in 2.17s =========================
+tests/test_acceptance.py::test_single_order_accept_and_credential_query PASSED
+tests/test_acceptance.py::test_round_requires_open_immediately_followed_by_close PASSED
+tests/test_acceptance.py::test_window_bounds_inclusive PASSED
+tests/test_acceptance.py::test_same_timestamp_pairing_uses_registration_order PASSED
+tests/test_acceptance.py::test_overlapping_windows_batch_accepted PASSED
+tests/test_acceptance.py::test_allocation_prefers_tightest_window PASSED
+tests/test_acceptance.py::test_shortage_rejects_whole_batch_and_consumes_nothing PASSED
+tests/test_acceptance.py::test_duplicate_order_no_in_batch_rejected PASSED
+tests/test_acceptance.py::test_already_accepted_order_no_rejected PASSED
+tests/test_acceptance.py::test_two_batches_contend_records PASSED
+tests/test_acceptance.py::test_backfill_after_acceptance_keeps_credential_and_single_use PASSED
+tests/test_acceptance.py::test_live_events_still_recorded_during_acceptance PASSED
+tests/test_acceptance.py::test_acceptance_validation_errors PASSED
+tests/test_acceptance.py::test_reset_clears_acceptances PASSED
+======================== 26 passed, 1 warning in 4.70s =========================
 ```
 
-原始输出：[`docs/pytest-transcript.txt`](pytest-transcript.txt)
-（warning 仅为 Starlette 对新版 httpx 测试客户端的弃用提示，不影响结果；
-报告中引用的 2.06s/2.17s 为不同次运行的耗时，各次结论均为 12 passed）。
+原始输出：[`docs/pytest-transcript.txt`](docs/pytest-transcript.txt)
+（warning 仅为 Starlette 对新版 httpx 测试客户端的弃用提示，不影响结果）。
 
-### 2.2 真实 HTTP 端到端实测（48/48 断言通过，退出码 0）
+### 2.2 真实 HTTP 端到端实测（验收主线 40/40，巡查主线 48/48）
 
-以**全新 SQLite 库** `/tmp/museum_final.db` 启动真实 uvicorn
-（命令与 Docker CMD 同款：`uvicorn app.main:app --host 127.0.0.1 --port 8000`），
-运行 `python3 scripts/e2e_demo.py --base-url http://127.0.0.1:8000`。
-完整原始记录：[`docs/e2e-transcript.txt`](e2e-transcript.txt)（48 行 `✅ PASS`、
-0 行 `❌ FAIL`，汇总“通过 48 项，失败 0 项”）。
+以全新 SQLite 库启动真实 uvicorn（命令与 Docker CMD 同款），依次运行
+`scripts/e2e_acceptance.py` 与 `scripts/e2e_demo.py`。
+原始记录：[`docs/e2e-acceptance-transcript.txt`](docs/e2e-acceptance-transcript.txt)、
+[`docs/e2e-transcript.txt`](docs/e2e-transcript.txt)。
 
-题目点名的两个实测动作，关键观察如下（运行批次编码 `T1201234954`）：
+任务点名的三个实测场景，关键观察如下：
 
-**(a) 开门触发复查（主线 A，步骤 3–6）**
+**(a) 时段重叠仍能验收（e2e 主线 A，步骤 1–4）**
 
-- `-120min` 对 `…A1` 查空（D-A 门初始关）→ `effective=true`，领班待巡只剩 `…A2`；
-- `-90min` 打开门 `D…A`：快照 `triggers` 记录
-  `component_codes=[…A1,…A2]`、`pending_codes_at_trigger=[…A2]`、`fired=true`；
-  `…A1` 由 `clear` 变为 `awaiting_recheck`，两厅均 `needs_patrol=true`；
-- `-80min` 关门后查询：**两厅仍待巡**（关门不撤销），门当前状态 `closed`；
-- 随后分别在 `-70/-60min` 对两厅查空（门已关）→ 均生效，A 线最终全部 `clear`。
+- 门 `DA…` 登记 4 轮（R1–R4）；同批报两张单：A1 窗口覆盖 R2/R3 要 1 轮、
+  A2 窗口覆盖 R3/R4 要 2 轮，两窗重叠 → **201 整批验收**；
+- 确定性分配：A1 配到 R2，A2 配到 R3+R4，两单凭据无交集（每条记录只用一次）；
+- `GET /api/acceptances/WO-…-A2` 返回验收当时用到的 4 条记录明细；
+- 同步骤还验证：批内单号重复 409、单号已验收 409，且两次退回均未落单。
 
-**(b) 补登期间报查空 + 成功/失败重判（主线 B，步骤 9–14）**
+**(b) 两批争用（e2e 主线 B，步骤 5–8）**
 
-时间线（B1/B2 与门 `D…B`）：`-120m` B1 查空生效 → `-100m` 开门触发整区复查 →
-`-90m` 的关门**漏报**。
+- 门 `DB…` 有 2 轮；第一批 B1 要 1 轮 → 201，占用最早一轮；
+- 第二批 B2 时段重叠、要 2 轮 → **409 整批退回**，明细“所需 2 轮、当前可用 1 轮”，
+  B2 未落单（查询 404）；
+- B2 改要 1 轮再报 → 201，配到剩余的 R2；B1 凭据仍是 R1 不变。
 
-1. `POST /api/backfills` 补登 `-90m close` → 补登单 `#1` 为 `pending`；
-2. **补登期间** `POST /api/checks` 对 B1 报 `-70m` 查空 → HTTP 201 正常收单，
-   但按当时已生效门记录（只有 `-100m open`）判定 `effective=false`，
-   原因“查空时刻该厅仍有门处于开启状态：D…B”；
-3. 领班查询：B1/B2 均待巡，快照含 `pending_backfills=[#1]`，
-   `/api/door-events` 中该门只有 1 条 `open`（pending 补登未写入门记录）；
-4. 失败路径：另提 `-150m close` 补登单 `#2`（早于开门，时间线矛盾）→
-   `apply` 返回 **409“补登失败，仍按原门记录判定：…缺少此前的开门记录”**，
-   单 `#2` 置 `rejected` 并留原因；再次查询待巡列表不变、门记录仍为 1 条；
-   服务日志对应 `POST /api/backfills/2/apply HTTP/1.1 409`，无异常栈；
-5. 成功路径：`POST /api/backfills/1/apply` → **200**，生成
-   `source='backfill'` 门记录；重判后——
-   - 补登期间那条 B1 `-70m` 查空在 `GET /api/checks` 中变为
-     **`effective=true`**（补齐的 `-90m` 关门早于该查空）；
-   - B1 状态 `clear`，领班待巡列表 B 组收缩为只剩 `B2`；
-   - 门当前状态回放为 `closed`；
-6. 补登后对 B2 `-50m` 查空生效，本批 6 个实测厅最终全部无需再巡。
+**(c) 补登后的凭据查询（e2e 主线 C，步骤 9–13）**
 
-**(c) 同刻按登记顺序（步骤 15，2 项断言）**
+- 门 `DC…` 一轮（-100m 开 / -90m 关）验收给 C1；
+- 补登一条 -95m 关门（落在 C1 凭据的开、关之间，使已占用的开门记录在时间线上
+  “紧接”新记录）→ 补登成功；
+- **凭据查询**：`GET /api/acceptances/WO-…-C1` 仍返回验收当时的开/关两条记录；
+- **记录单用**：新单 C2 在同一时段要 1 轮 → 409（候选轮次含已占用记录，不可用），
+  C2 未落单；
+- 再补登一对全新开/关 → 新单 C3 用补登记录验收 201；C1 凭据第三次核对仍不变。
 
-- 同一时刻 `T` 先登记 C1 查空、后登记 DC 关门 → 查空判定**不生效**
-  （同刻 reg_seq 小者先回放，查空时门仍开）；
-- 另一组同一时刻先登记 DE 关门、后登记 E1 查空 → 查空**生效**。
+附加校验（步骤 14–15）：`open,open,close` 只算一轮；窗口恰好等于开/关时刻
+（含两端）验收通过；未知门 404、时段倒置 422、轮数为 0 422、空批 422。
 
-另外对运行中的服务实测：`GET /docs` → 200（Swagger UI）、`GET /` → 200
-（中文看板）、`GET /openapi.json` → 200（含全部目标路径）、
-`GET /api/health` → 200；uvicorn 访问日志中所有请求状态符合预期，无 traceback。
+### 2.3 并发探针（“配轮次时门岗上报照常入账”）
 
-README 第 3 节给出的 curl 演示序列（重置 → 查空 → 开门触发 ABCD 整区 →
-补登期间查空不生效 → pending 查询 → apply 重判销项 → 矛盾补登 409）
-也已用独立标准库脚本按文档逐步执行核对，**17 项预期全部成立**
-（含 409 响应中的驳回原因与 rejected 留痕），保证照文档操作即可复现。
+对运行中的服务以 6 线程并发：3 线程发 90 条门岗上报、3 线程发 30 批验收。
+结果（[`docs/concurrent-probe.txt`](docs/concurrent-probe.txt)）：
 
-### 2.3 容器等价验证（因沙箱无 Docker）
+- 门岗上报 **90/90 全部 201**（照常入账）；
+- 验收 201/409 均为正常业务结论（争用失败者整批退回），**无 5xx、无锁错误**；
+- 全部落单工单的凭据记录 id 无重复（记录单用在并发下成立，UNIQUE 兜底）。
 
-- `docker-compose.yml` 用 PyYAML 解析并断言关键结构
-  （端口 `8000:8000`、`MUSEUM_DB=/data/museum.db`、命名卷名
-  `museum-patrol-data`、healthcheck）通过。
-- 用 uv 安装独立 **Python 3.12** 环境，按 `requirements.txt` 安装
-  fastapi 0.165.0 / uvicorn 0.55.0（与 Dockerfile 基础镜像同系），
-  启动 `uvicorn app.main:app`（端口 8001）：`/api/health` 200、
-  首次播种后 `/api/foreman/needs` 返回 `['A'..'F']`、`/docs` 200。
-- 最终 8000 端口实测服务本身使用 Python 3.11 + 同一套锁定依赖，
-  启动命令与容器 CMD 完全一致。
+> 该探针同时暴露了基线的 SQLite 线程安全检查缺陷（并发下 500），
+> 已修复（见 1.4-1），修复后探针通过。
+
+### 2.4 README 演示序列核对
+
+README 第 3 节的工单验收 curl 序列（重置 → 4 轮记录 → 重叠双单 201 →
+凭单号查凭据 → 争用 409 → 补登新记录验收 → 凭据不变）已在运行中的服务上
+逐步执行核对，输出与文档注释一致（WO-001→09:10/09:12 一轮，
+WO-002→09:20/09:22、09:30/09:32 两轮，WO-003 409，WO-004 用补登记录 201，
+WO-001 凭据不变）。巡查主线 curl 序列（基线）亦保持可用。
+
+### 2.5 容器等价验证（因沙箱无 Docker）
+
+- `docker-compose.yml` 与 `Dockerfile` 未改动，沿用基线校验结论
+  （YAML 结构、端口、卷、健康检查）；
+- 实测使用 Python 3.11 + 锁定依赖（fastapi 0.165.0 / uvicorn 0.55.0），
+  启动命令与容器 CMD 完全一致；基线已在 Python 3.12（镜像同系）验证过同一
+  依赖集可安装可启动，本次无新增依赖（`requirements.txt` 未变）。
 
 ## 3. 交付前核对（改动核对）
 
-- `python -m compileall app scripts tests` 通过（无语法错误）。
-- 全量 pytest 12/12 通过；e2e 48/48 通过（上述记录为最终代码下的干净库复跑结果；
-  最后一次对 `app/main.py` 仅改动模块级 `MUSEUM_SEED` 读取与导入清理，
-  改动后已重跑 pytest 12/12）。
-- 工作区文件清单（不含 `.git`、`__pycache__`、`.pytest_cache`）：
-
-```
-.dockerignore  .gitignore  Dockerfile  README.md  DELIVERY.md
-docker-compose.yml  requirements.txt
-app/__init__.py  app/db.py  app/adjudication.py  app/schemas.py
-app/service.py  app/main.py  app/timeutil.py
-scripts/e2e_demo.py
-tests/conftest.py  tests/test_adjudication.py
-docs/e2e-transcript.txt  docs/pytest-transcript.txt
-test-results/pytest.txt
-```
-
-- `git status`：上述文件均为新增未跟踪（仓库初始提交为空树，无既有代码被修改；
-  会话开始时工作区 clean）。未在 `/workspace` 留下任何 `*.db`
-  （所有实测库都在 `/tmp`）。
-- 复现实验：`docker compose up --build` 后执行
-  `python3 scripts/e2e_demo.py`（脚本仅用标准库，也可用 `--base-url` 指向
-  任意地址）；或 `python -m pytest tests/ -q`。
+- `python -m compileall app scripts tests` 通过。
+- 全量 pytest 26/26 通过；两个 e2e 脚本在最终代码、干净库上复跑
+  48/48 与 40/40 通过；并发探针通过。
+- 改动清单（相对基线归档）：
+  - 新增：`app/acceptance.py`、`tests/test_acceptance.py`、
+    `scripts/e2e_acceptance.py`、`docs/e2e-acceptance-transcript.txt`、
+    `docs/concurrent-probe.txt`；
+  - 修改：`app/db.py`（3 张新表、reset 修复、连接线程安全）、
+    `app/service.py`（批量验收与凭据查询）、`app/schemas.py`（验收请求模型）、
+    `app/main.py`（3 条路由、/docs 分组、看板卡片）、`app/__init__.py`
+    （版本 1.1.0）、`README.md`、`DELIVERY.md`、`tests/test_acceptance.py` 回归、
+    `docs/pytest-transcript.txt`、`docs/e2e-transcript.txt`、
+    `test-results/pytest.txt`；
+  - 未改动：`Dockerfile`、`docker-compose.yml`、`requirements.txt`、
+    `app/adjudication.py`、`app/timeutil.py`、`tests/test_adjudication.py`、
+    `tests/conftest.py`、`scripts/e2e_demo.py`。
+- 未在 `/workspace` 留下任何 `*.db`（实测库均在 `/tmp`）。
 
 ## 4. 设计取舍（需要评审知晓的口径）
 
-1. **“连通区域”按门表拓扑静态连通分量计算**：门记录定义“门连着哪两个厅”，
-   分量不因门当前开/关而改变；开门事件是复查触发时机，门的开/关状态用于
-   查空生效判定。此口径下开门可沿拓扑链传播（测试
-   `test_static_component_propagates_transitively` 锁定）。若题意要求仅按
-   “当前开启的门”做动态连通，改动集中在 `app/adjudication.py` 开门分支的
-   分量求解（约 10 行），引擎其余部分不变。
-2. **补登失败规则**题目未定义，本实现采用确定性的“时间线动作一致性 + 重复检测”
-   （open 前须 closed、close 前须 open、同门同刻同动作不可重复）。任何失败都
-   不写 `door_events`，从而保证“仍按原门记录判断”。
-3. 领班查询为**当前时刻全量快照**（事件回放至全部记录末尾）；未提供
-   as-of 历史时点查询与分页。
+1. **“紧接”按完整记录序列判定**：配对结构不剔除已占用记录；占用只过滤可用性。
+   这保证“补登给已占用记录配上新记录”不会释放该记录，也不会改变既有凭据。
+2. **整批分配用最优匹配而非先到先得**：按“槽位时刻升序 + 截止最早优先”分配，
+   只要存在可行配法就能验收（更贴合“能给整批配齐轮数就验收”）；同优先级按
+   报单先后，结果确定。
+3. **退回语义**：配不齐 / 批内单号重复 / 单号已验收统一 409 并在 `details`
+   中给出结构化原因；未知门 404、参数非法 422（与基线错误风格一致）。
+4. **验收快照**：凭据以事件 id 形式落库（门记录只增不删，内容不可变），
+   查询时联表取出即“验收当时用到的记录”。
+5. 批次内的工单不校验“同一单号在不同门/不同时段”之外的业务冲突（如窗口
+   完全相同的两个不同单号允许同时验收，只要轮数配得齐）。
 
 ## 5. 未完成项 / 限制
 
-1. **未在本沙箱实际执行 `docker compose up --build`**：环境中没有 `docker`/
-   `dockerd`/`docker-compose`，无 `/var/run/docker.sock`，当前用户 uid=1001
-   无 root/sudo，且 `unshare -Ur` 被拒（user namespace 不可用），
-   rootless Docker 也无法搭建。已用“Python 3.12 + 锁定依赖 + 与 Dockerfile
-   相同的 uvicorn 启动命令 + Compose YAML 校验”做了等价验证；
-   **需在有 Docker 的验收环境执行一次 `docker compose up --build` 完成容器级
-   验收**（若构建网络无法访问 PyPI，需配置内网 pip 镜像）。
-2. **无身份认证与权限模型**：领班与巡查员共用同一 API 面，未区分角色/签名；
-   生产化需加鉴权、操作人审计与速率限制。
-3. **未做并发压测**：SQLite + 每请求连接适用于闭馆巡查这类低频演示/中小规模
-   场景；多写入并发下依赖 SQLite 忙等待（`busy_timeout=30000`），高并发应迁移
-   PostgreSQL。
-4. **未提交 git commit / 未打镜像标签推送**：按约定仅在用户明确要求时提交；
-   镜像仅由 Compose 本地构建（`museum-patrol-fastapi:1.0.0`）。
-5. 前端仅提供一个零依赖的状态看板与 Swagger 文档，未做独立巡查员/领班 UI；
-   所有业务能力均通过 API 与 `/docs` 提供，符合题目“从 /docs 演示”的要求。
+1. **未在本沙箱实际执行 `docker compose up --build`**：环境中没有
+   `docker`/`dockerd`，无 `/var/run/docker.sock`，user namespace 不可用，
+   rootless Docker 无法搭建。已用“锁定依赖 + 与 Dockerfile 相同的 uvicorn
+   启动命令 + Compose YAML 校验”做等价验证；**需在有 Docker 的验收环境执行
+   一次 `docker compose up --build` 完成容器级验收**。
+2. **并发探针为自研脚本而非正式压测**：验证了功能正确性（无 5xx、单用成立、
+   上报不丢），未测吞吐量；高并发场景应迁移 PostgreSQL（SQLite 写串行化）。
+3. **无身份认证**：领班/巡查员/验收人共用同一 API 面，未做角色与审计。
+4. **验收不可撤销**：未提供作废/冲正接口（题目未要求）；如需，应新增
+   “作废批次”接口并释放记录占用。
+5. **未提交 git commit**：按约定仅在用户明确要求时提交。

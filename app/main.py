@@ -1,4 +1,5 @@
-"""FastAPI 入口：闭馆巡查「查空 / 开门触发复查 / 补登重判」服务。
+"""FastAPI 入口：闭馆巡查「查空 / 开门触发复查 / 补登重判」
++ 维修工单「批量验收 / 凭据查询」服务。
 
 启动（Docker Compose）：
     docker compose up --build
@@ -23,6 +24,7 @@ from . import __version__, service
 from .adjudication import recompute
 from .db import DB_PATH, connect, init_db
 from .schemas import (
+    AcceptanceBatchCreate,
     BackfillCreate,
     CheckCreate,
     DoorCreate,
@@ -35,8 +37,9 @@ TAGS_MASTER = "1. 基础数据（展厅 / 门）"
 TAGS_DOOR = "2. 开关门记录（实时登记）"
 TAGS_CHECK = "3. 查空记录（巡查员上报）"
 TAGS_BACKFILL = "4. 漏报补登（申请 / 生效 / 失败）"
-TAGS_FOREMAN = "5. 领班查询（还得再巡的展厅）"
-TAGS_ADMIN = "6. 演示管理"
+TAGS_ACCEPT = "5. 维修工单验收（批量配轮 / 凭据查询）"
+TAGS_FOREMAN = "6. 领班查询（还得再巡的展厅）"
+TAGS_ADMIN = "7. 演示管理"
 
 ROOT_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -70,13 +73,14 @@ ROOT_HTML = """<!doctype html>
 </head>
 <body>
 <header>
-  <h1>闭馆巡查 · 查空 / 开门触发复查 / 补登重判</h1>
+  <h1>闭馆巡查 · 查空 / 开门触发复查 / 补登重判 / 工单批量验收</h1>
   <p>FastAPI + SQLite · 判定按实际时刻排序，同刻按登记顺序 · <a href="/docs" style="color:#9fd3ff">在 /docs 在线演示接口</a> · <a href="/redoc" style="color:#9fd3ff">ReDoc</a></p>
 </header>
 <main>
   <div style="margin:8px 0 16px">
     <a class="btn" href="/docs">打开 Swagger /docs 演示</a>
     <a class="btn secondary" href="/api/foreman/halls">领班查询 JSON</a>
+    <a class="btn secondary" href="/api/acceptances">已验收工单 JSON</a>
     <a class="btn secondary" href="/api/health">健康检查</a>
     <button class="btn secondary" onclick="load()">刷新状态</button>
   </div>
@@ -86,22 +90,29 @@ ROOT_HTML = """<!doctype html>
     <tbody id="rows"></tbody>
   </table>
   <p class="note">
-    规则：初始各厅待查、门全关；查空仅在该厅全部门关闭时生效；开门后其连通区域内若仍有待查厅，
+    巡查规则：初始各厅待查、门全关；查空仅在该厅全部门关闭时生效；开门后其连通区域内若仍有待查厅，
     整个连通区域标记重巡，关门不撤销；漏报开关门可补登，补登成功后用补齐的门记录与全部历史查空重判，
-    补登失败则维持原判定。完整端到端实测脚本：<code>python3 scripts/e2e_demo.py --base-url http://localhost:8000</code>
+    补登失败则维持原判定。<br/>
+    验收规则：维修工单批量验收——一轮 = 一条开门记录紧接一条关门记录且两条都在试门时段内（含两端）；
+    整批配齐轮数才验收，配不齐 / 批内单号重复 / 单号已验收则整批退回、不占用任何记录；
+    每条门记录全库只用一次，验收以存单时已生效的门记录为准，凭单号可查验收当时用到的开关门记录。<br/>
+    完整端到端实测脚本：<code>python3 scripts/e2e_demo.py --base-url http://localhost:8000</code>（巡查主线）、
+    <code>python3 scripts/e2e_acceptance.py --base-url http://localhost:8000</code>（工单验收主线）。
   </p>
 </main>
 <script>
 const STATE_LABEL = {pending:['初始待查','b-pending'], awaiting_recheck:['等待复查','b-recheck'], clear:['查空通过','b-clear']};
 async function load(){
   const r = await fetch('/api/foreman/halls'); const d = await r.json();
+  const ra = await fetch('/api/acceptances'); const acc = await ra.json();
   document.getElementById('cards').innerHTML = `
     <div class="card"><div class="n">${d.counts.halls}</div><div class="l">展厅总数</div></div>
     <div class="card"><div class="n" style="color:#9b1c1c">${d.needs_patrol_count}</div><div class="l">还得再巡的展厅</div></div>
     <div class="card"><div class="n">${d.counts.doors}</div><div class="l">门</div></div>
     <div class="card"><div class="n">${d.counts.door_events}</div><div class="l">已生效开关门记录</div></div>
     <div class="card"><div class="n">${d.counts.check_records}</div><div class="l">查空记录</div></div>
-    <div class="card"><div class="n">${d.counts.pending_backfills}</div><div class="l">待处理补登单</div></div>`;
+    <div class="card"><div class="n">${d.counts.pending_backfills}</div><div class="l">待处理补登单</div></div>
+    <div class="card"><div class="n" style="color:#1b5e20">${acc.length}</div><div class="l">已验收工单</div></div>`;
   document.getElementById('rows').innerHTML = d.halls.map(h => {
     const [label, cls] = STATE_LABEL[h.state] || [h.state, 'b-pending'];
     const doors = h.open_doors_now.map(x=>x.code).join(', ') || '—';
@@ -120,10 +131,11 @@ load();
 def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
     """构造应用。``db_path`` 主要给测试注入临时数据库；默认读环境变量。"""
     app = FastAPI(
-        title="闭馆巡查服务：查空与复查判定",
+        title="闭馆巡查服务：查空与复查判定 + 维修工单批量验收",
         version=__version__,
         description=(
-            "闭馆后巡查员上报查空，领班通过本接口获取**还得再巡的展厅**。\n\n"
+            "闭馆后巡查员上报查空，领班通过本接口获取**还得再巡的展厅**；"
+            "维修工单则由领班**批量验收**：按每扇门的已生效开关门记录配试门轮次。\n\n"
             "核心规则：\n"
             "1. 初始各厅待查、所有门关闭；\n"
             "2. 所有记录按**实际时刻**排序判定，同一时刻按**登记顺序**（全局 reg_seq）；\n"
@@ -131,6 +143,13 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
             "4. 开门后，若该门所属连通区域内仍有待查厅，**整个连通区域重巡**，关门不撤销；\n"
             "5. 漏报开关门可补登：pending 补登不影响当前判定；apply 成功后按补齐的门记录与"
             "此前全部查空**全量重判**；补登失败维持原门记录判定。\n\n"
+            "工单验收：\n"
+            "1. 一轮 = 一条开门记录**紧接**一条关门记录，两条都在试门时段内（含两端）；\n"
+            "2. 每张工单填单号、门号、试门起止时刻与所需轮数，**整批原子**："
+            "全部配齐才验收，配不齐 / 批内单号重复 / 单号已验收则整批退回、不占用任何记录；\n"
+            "3. 每条门记录全库只能用一次；验收以存单时已生效的门记录为准，"
+            "之后的补登不改变已配凭据；\n"
+            "4. 凭单号可查到验收当时用到的开关门记录。\n\n"
             "Docker Compose 启动后从 <code>/docs</code> 开始演示。"
         ),
         openapi_tags=[
@@ -138,6 +157,7 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
             {"name": TAGS_DOOR, "description": "开关门实时记录，登记即生效"},
             {"name": TAGS_CHECK, "description": "巡查员查空上报，收单留痕，是否生效由引擎判定"},
             {"name": TAGS_BACKFILL, "description": "漏报事件补登：申请 → 校验生效 / 失败驳回"},
+            {"name": TAGS_ACCEPT, "description": "维修工单批量验收：按已生效门记录配试门轮次，整批原子；凭单号查验收凭据"},
             {"name": TAGS_FOREMAN, "description": "领班接口：还得再巡的展厅与完整判定快照"},
             {"name": TAGS_ADMIN, "description": "演示环境重置"},
         ],
@@ -297,6 +317,25 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
             "message": "补登成功并已重判。",
             "needs_patrol_codes": snapshot["needs_patrol_codes"],
         }
+
+    # ------------------------------------------------------------ 维修工单批量验收
+
+    @app.post("/api/acceptances", tags=[TAGS_ACCEPT], status_code=201,
+              summary="批量验收维修工单：按各门已生效记录配试门轮次，整批原子生效")
+    def post_acceptances(
+        body: AcceptanceBatchCreate, conn: sqlite3.Connection = Depends(get_db)
+    ) -> dict:
+        return service.create_acceptance_batch(conn, body)
+
+    @app.get("/api/acceptances", tags=[TAGS_ACCEPT],
+             summary="已验收工单列表（含每单配到的轮次凭据）")
+    def get_acceptances(conn: sqlite3.Connection = Depends(get_db)) -> list[dict]:
+        return service.list_acceptances(conn)
+
+    @app.get("/api/acceptances/{order_no}", tags=[TAGS_ACCEPT],
+             summary="凭单号查验收当时用到的开关门记录")
+    def get_acceptance(order_no: str, conn: sqlite3.Connection = Depends(get_db)) -> dict:
+        return service.get_acceptance_by_order_no(conn, order_no)
 
     # ------------------------------------------------------------ 领班查询
 

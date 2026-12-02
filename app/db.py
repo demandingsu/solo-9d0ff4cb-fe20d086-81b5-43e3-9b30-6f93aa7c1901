@@ -1,4 +1,5 @@
-"""SQLite 持久层：展厅、门（连着哪两个厅）、开关门记录、查空记录、补登单。
+"""SQLite 持久层：展厅、门（连着哪两个厅）、开关门记录、查空记录、补登单，
+以及维修工单验收（批次 / 工单 / 轮次凭据）。
 
 设计要点
 --------
@@ -9,6 +10,10 @@
    即使刚刚才录入，也会回到它真实发生的时间位置参与回放。
 3. 只有 ``door_events`` 中的行是“已生效的门记录”；``backfills`` 里
    ``pending`` 的补登单尚未写入门记录，不参与判定。
+4. 验收只增不改：``work_orders`` / ``acceptance_rounds`` 在整批配齐时
+   一次性写入（单事务），``acceptance_rounds`` 上
+   ``open_event_id`` / ``close_event_id`` 的 UNIQUE 约束保证
+   “每条记录只能用一次”；验收后不再回改，补登新记录不影响已存凭据。
 """
 
 from __future__ import annotations
@@ -92,11 +97,51 @@ CREATE TABLE IF NOT EXISTS backfills (
     processed_at      TEXT
 );
 
+-- 维修工单验收批次（整批原子：要么整批验收，要么整批退回、一行不写）。
+CREATE TABLE IF NOT EXISTS acceptance_batches (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_count INTEGER NOT NULL,
+    actor       TEXT,                          -- 验收领班
+    note        TEXT,
+    created_at  TEXT NOT NULL
+);
+
+-- 已验收的维修工单。order_no 全库唯一；验收后以存单时配定的凭据为准，
+-- 之后的补登不改单、不释放记录。
+CREATE TABLE IF NOT EXISTS work_orders (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_no         TEXT NOT NULL UNIQUE,      -- 工单号
+    door_id          INTEGER NOT NULL REFERENCES doors(id),
+    window_start     TEXT NOT NULL,             -- 试门时段起（含）
+    window_end       TEXT NOT NULL,             -- 试门时段止（含）
+    window_start_us  INTEGER NOT NULL,
+    window_end_us    INTEGER NOT NULL,
+    rounds_required  INTEGER NOT NULL CHECK (rounds_required >= 1),
+    rounds_assigned  INTEGER NOT NULL,          -- 验收时实际配到的轮数（=所需轮数）
+    batch_id         INTEGER NOT NULL REFERENCES acceptance_batches(id),
+    actor            TEXT,
+    note             TEXT,
+    created_at       TEXT NOT NULL
+);
+
+-- 验收凭据：每轮用到的开门/关门记录。两个 UNIQUE 约束在数据库层面
+-- 落实“每条记录只能用一次”。
+CREATE TABLE IF NOT EXISTS acceptance_rounds (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id       INTEGER NOT NULL REFERENCES work_orders(id),
+    round_no       INTEGER NOT NULL,            -- 单内第几轮（1 起）
+    open_event_id  INTEGER NOT NULL UNIQUE REFERENCES door_events(id),
+    close_event_id INTEGER NOT NULL UNIQUE REFERENCES door_events(id),
+    UNIQUE(order_id, round_no)
+);
+
 CREATE INDEX IF NOT EXISTS idx_door_events_door_time
     ON door_events(door_id, occurred_us, reg_seq);
 CREATE INDEX IF NOT EXISTS idx_checks_hall_time
     ON check_records(hall_id, occurred_us, reg_seq);
 CREATE INDEX IF NOT EXISTS idx_backfills_status ON backfills(status);
+CREATE INDEX IF NOT EXISTS idx_acceptance_rounds_order
+    ON acceptance_rounds(order_id);
 """
 
 #: 演示用初始拓扑：一条 4 厅链 + 一个 2 厅连通块，共 6 厅 4 门。
@@ -119,12 +164,17 @@ SEED_DOORS = [
 
 
 def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
-    """打开一个 SQLite 连接（Row 工厂、外键开启、忙等待）。"""
+    """打开一个 SQLite 连接（Row 工厂、外键开启、忙等待）。
+
+    ``check_same_thread=False``：FastAPI 的依赖注入与同步端点可能运行在
+    线程池的不同线程，连接按请求创建、随请求关闭，不跨请求共享，
+    因此关闭线程检查是安全的（这也是并发下“门岗上报照常入账”的前提）。
+    """
     path = db_path or DB_PATH
     # 内存库 / 相对路径 / 绝对路径都支持；确保父目录存在。
     if path != ":memory:":
         Path(path).resolve().parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30.0)
+    conn = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -182,17 +232,28 @@ def init_db(db_path: Optional[str] = None, seed: bool = True) -> None:
 
 
 def reset_all(conn: sqlite3.Connection, seed: bool = True) -> None:
-    """清空全部业务数据并重建表（演示 / 反复实测用）。"""
+    """清空全部业务数据并重建表（演示 / 反复实测用）。
+
+    ``door_events.backfill_id`` 与 ``backfills.applied_event_id`` 构成循环
+    外键：开启外键时 DROP 任一张都会因另一张的引用行而失败，因此先临时
+    关闭外键检查再整批 DROP（SQLite 在开启外键时 DROP 父表会先隐式清空
+    其行，子表引用行会触发约束）。DROP 顺序按外键依赖从子到父排列。
+    """
+    conn.execute("PRAGMA foreign_keys = OFF")
     conn.executescript(
         """
+        DROP TABLE IF EXISTS acceptance_rounds;
+        DROP TABLE IF EXISTS work_orders;
+        DROP TABLE IF EXISTS acceptance_batches;
         DROP TABLE IF EXISTS door_events;
-        DROP TABLE IF EXISTS check_records;
         DROP TABLE IF EXISTS backfills;
+        DROP TABLE IF EXISTS check_records;
         DROP TABLE IF EXISTS doors;
         DROP TABLE IF EXISTS halls;
         DROP TABLE IF EXISTS app_meta;
         """
     )
+    conn.execute("PRAGMA foreign_keys = ON")
     create_schema(conn)
     if seed:
         seed_demo(conn)
